@@ -1,0 +1,242 @@
+# Klima Raum A – Regelung nach externem Raumfuehler (Home Assistant Package)
+#
+# Ablauf: Raumfuehler -> Mittelwert (sensor.raum_a_mittel) -> lokale Integration (Remote Temperature)
+#         Wunsch-Helfer (input_number.wunschtemp_raum_a) -> Hauptsteuerung -> climate.set_temperature
+#         Aenderung am Geraet (App, Fernbedienung, Sprachassistent) -> Sync -> neuer Wunsch
+#
+# Vor dem Einsatz ersetzen (Suchen/Ersetzen):
+#   climate.klima_raum_a        Klima-Entitaet der lokalen Integration
+#   sensor.raum_a_fuehler_1..3  eigene Temperatursensoren (beliebig viele, Liste unten anpassen)
+#   input_boolean.urlaub        eigener Urlaubsschalter (oder den Helfer unten benutzen)
+# Fuer weitere Geraete die Datei kopieren und "raum_a" ueberall ersetzen.
+
+input_number:
+  wunschtemp_raum_a:
+    name: Wunschtemperatur Raum A
+    min: 16
+    max: 30
+    step: 0.5
+    unit_of_measurement: "°C"
+    icon: mdi:thermometer
+    mode: box
+  # Nur fuer die Automation: zuletzt automatisch geschriebener Zielwert
+  letzte_automatische_zieltemp_raum_a:
+    name: Letzte automatische Zieltemperatur Raum A
+    min: 0
+    max: 40
+    step: 0.1
+    unit_of_measurement: "°C"
+    mode: box
+
+input_text:
+  # Echo-Liste: eigene Sollwerte der Hauptsteuerung "wert@ablauf_zeitstempel", max. 8 Eintraege, je 10 min gueltig.
+  # Damit die Sync-Automation eigene Schreibvorgaenge nicht als Benutzer-Aenderung zurueckuebernimmt.
+  eigene_sollwerte_raum_a:
+    name: Eigene Sollwerte Raum A
+    max: 255
+
+input_boolean:
+  # Weglassen, wenn es schon einen Urlaubsschalter gibt.
+  urlaub:
+    name: Urlaub
+    icon: mdi:airplane
+
+template:
+  - sensor:
+      # Mittelwert der verfuegbaren Fuehler; nicht verfuegbare werden ausgelassen.
+      - name: Raum A Mittel
+        unique_id: raum_a_mittel
+        unit_of_measurement: "°C"
+        device_class: temperature
+        state_class: measurement
+        state: >-
+          {% set werte = ['sensor.raum_a_fuehler_1', 'sensor.raum_a_fuehler_2', 'sensor.raum_a_fuehler_3']
+             | map('states') | select('is_number') | map('float') | list %}
+          {{ (werte | sum / werte | count) | round(1) if werte | count > 0 else none }}
+        availability: >-
+          {{ ['sensor.raum_a_fuehler_1', 'sensor.raum_a_fuehler_2', 'sensor.raum_a_fuehler_3']
+             | map('states') | select('is_number') | list | count > 0 }}
+
+automation:
+  # ---------------------------------------------------------------------------
+  # Hauptsteuerung: Geraetesollwert = Wunsch (auf 0,5 °C gerundet, in min/max des Geraets).
+  # Laeuft nur bei Ereignissen, nicht im Takt. Schreibt nur bei geaendertem Ziel, Moduswechsel
+  # oder wenn die Nachkontrolle einen abweichenden Geraetesollwert findet.
+  # Nicht im Urlaub, schaltet ein ausgeschaltetes Geraet nie ein.
+  # ---------------------------------------------------------------------------
+  - id: klima_raum_a_hauptsteuerung
+    alias: "Klima Raum A: Hauptsteuerung (externer Fuehler)"
+    mode: restart
+    triggers:
+      - trigger: state
+        entity_id: input_number.wunschtemp_raum_a
+        id: wunsch
+      - trigger: state
+        entity_id: climate.klima_raum_a
+        to: [auto, heat, cool]
+        id: modus_neu
+      - trigger: homeassistant
+        event: start
+        id: ha_start
+      - trigger: state
+        entity_id: input_boolean.urlaub
+        to: "off"
+        id: urlaub_aus
+      - trigger: event
+        event_type: klima_raum_a_nachkontrolle
+        id: nachkontrolle
+    conditions:
+      - condition: state
+        entity_id: input_boolean.urlaub
+        state: "off"
+      - condition: state
+        entity_id: climate.klima_raum_a
+        state: [auto, heat, cool]
+    actions:
+      - variables:
+          ziel: >-
+            {% set w = states('input_number.wunschtemp_raum_a') %}
+            {% set lo = state_attr('climate.klima_raum_a', 'min_temp') %}
+            {% set hi = state_attr('climate.klima_raum_a', 'max_temp') %}
+            {% set lo = lo | float if is_number(lo) else 16.0 %}
+            {% set hi = hi | float if is_number(hi) else 30.0 %}
+            {% if is_number(w) %}{{ [[((w | float * 2) | round) / 2, lo] | max, hi] | min }}{% else %}{{ none }}{% endif %}
+      - condition: template
+        value_template: "{{ ziel not in [none, 'None', 'unknown', 'unavailable', ''] }}"
+      - condition: template
+        value_template: >-
+          {% set letzte = states('input_number.letzte_automatische_zieltemp_raum_a') %}
+          {% set geraet = state_attr('climate.klima_raum_a', 'temperature') %}
+          {% set ziel_geaendert = not is_number(letzte) or (ziel | float - letzte | float) | abs > 0.01 %}
+          {% set geraet_falsch = not is_number(geraet) or (ziel | float - geraet | float) | abs > 0.01 %}
+          {{ ziel_geaendert
+             or trigger.id == 'modus_neu'
+             or (trigger.id in ['nachkontrolle', 'ha_start', 'urlaub_aus'] and geraet_falsch) }}
+      - variables:
+          echo_neu: >-
+            {% set raw = states('input_text.eigene_sollwerte_raum_a') %}
+            {% set jetzt = as_timestamp(now()) %}
+            {% set ns = namespace(items=[]) %}
+            {% if raw not in ['unknown', 'unavailable', ''] %}
+              {% for item in raw.split(',') %}
+                {% set p = item.split('@') %}
+                {% if p | length == 2 and is_number(p[0]) and is_number(p[1]) and p[1] | float > jetzt %}
+                  {% set ns.items = ns.items + [p[0] ~ '@' ~ (p[1] | float | int)] %}
+                {% endif %}
+              {% endfor %}
+            {% endif %}
+            {% set geraet = state_attr('climate.klima_raum_a', 'temperature') %}
+            {% if is_number(geraet) and (geraet | float - ziel | float) | abs <= 0.01 %}
+              {{ ns.items[-8:] | join(',') }}
+            {% else %}
+              {{ (ns.items + [(ziel | float | round(1) | string) ~ '@' ~ ((jetzt + 600) | int)])[-8:] | join(',') }}
+            {% endif %}
+      # Nur vormerken, wenn das Geraet den Wert noch nicht hat (sonst kaeme nie ein Echo).
+      - action: input_text.set_value
+        continue_on_error: true
+        target:
+          entity_id: input_text.eigene_sollwerte_raum_a
+        data:
+          value: "{{ echo_neu }}"
+      - action: input_number.set_value
+        target:
+          entity_id: input_number.letzte_automatische_zieltemp_raum_a
+        data:
+          value: "{{ ziel }}"
+      - action: climate.set_temperature
+        target:
+          entity_id: climate.klima_raum_a
+        data:
+          temperature: "{{ ziel }}"
+
+  # ---------------------------------------------------------------------------
+  # Nachkontrolle: 90 s nach einem automatischen Schreibvorgang oder Moduswechsel einmal pruefen.
+  # Weicht der Geraetesollwert ab (Befehl nicht angekommen), schreibt die Hauptsteuerung erneut.
+  # ---------------------------------------------------------------------------
+  - id: klima_raum_a_nachkontrolle
+    alias: "Klima Raum A: Nachkontrolle"
+    mode: restart
+    triggers:
+      - trigger: state
+        entity_id: input_number.letzte_automatische_zieltemp_raum_a
+        for: "00:01:30"
+      - trigger: state
+        entity_id: climate.klima_raum_a
+        to: [auto, heat, cool]
+        for: "00:01:30"
+    conditions:
+      - condition: template
+        value_template: >-
+          {% set ziel = states('input_number.letzte_automatische_zieltemp_raum_a') %}
+          {% set geraet = state_attr('climate.klima_raum_a', 'temperature') %}
+          {{ is_number(ziel) and (not is_number(geraet) or (ziel | float - geraet | float) | abs > 0.01) }}
+    actions:
+      - event: klima_raum_a_nachkontrolle
+
+  # ---------------------------------------------------------------------------
+  # Sync: Aendert jemand den Sollwert am Geraet (App, Cloud, Fernbedienung, Sprachassistent),
+  # wird der Wert nach 2 s als neuer Wunsch uebernommen. Eigene Sollwerte aus der Echo-Liste
+  # (max. 10 min alt) werden nicht uebernommen, direkte Bedienung in HA schon.
+  # Rueckkehr aus "unavailable" zaehlt nicht.
+  # ---------------------------------------------------------------------------
+  - id: klima_raum_a_sync
+    alias: "Klima Raum A: Sollwert vom Geraet als Wunsch uebernehmen"
+    mode: restart
+    triggers:
+      - trigger: state
+        entity_id: climate.klima_raum_a
+        attribute: temperature
+    conditions:
+      - condition: template
+        value_template: >-
+          {% set neu = trigger.to_state.attributes.get('temperature') if trigger.to_state is not none else none %}
+          {% set alt = trigger.from_state.attributes.get('temperature') if trigger.from_state is not none else none %}
+          {{ is_number(neu) and is_number(alt)
+             and is_number(states('input_number.wunschtemp_raum_a'))
+             and states('input_text.eigene_sollwerte_raum_a') not in ['unknown', 'unavailable'] }}
+    actions:
+      - delay: "00:00:02"
+      - variables:
+          neu: "{{ trigger.to_state.attributes.get('temperature') | float(0) }}"
+          neuer_wunsch: "{{ ((neu | float * 2) | round) / 2 }}"
+          direkt_in_ha: "{{ trigger.to_state.context is not none and trigger.to_state.context.user_id is not none }}"
+          stabil: >-
+            {% set akt = state_attr('climate.klima_raum_a', 'temperature') %}
+            {{ is_number(akt) and (akt | float - neu | float) | abs <= 0.01 }}
+          auswertung: >-
+            {% set raw = states('input_text.eigene_sollwerte_raum_a') %}
+            {% set jetzt = as_timestamp(now()) %}
+            {% set ns = namespace(items=[], echo=false, verbraucht=false) %}
+            {% if raw not in ['unknown', 'unavailable', ''] %}
+              {% for item in raw.split(',') %}
+                {% set p = item.split('@') %}
+                {% if p | length == 2 and is_number(p[0]) and is_number(p[1]) and p[1] | float > jetzt %}
+                  {% set treffer = (p[0] | float - neu | float) | abs <= 0.01 %}
+                  {% if treffer %}{% set ns.echo = true %}{% endif %}
+                  {% if treffer and stabil and not ns.verbraucht %}
+                    {% set ns.verbraucht = true %}
+                  {% else %}
+                    {% set ns.items = ns.items + [p[0] ~ '@' ~ (p[1] | float | int)] %}
+                  {% endif %}
+                {% endif %}
+              {% endfor %}
+            {% endif %}
+            {{ {'liste': ns.items[-8:] | join(','), 'echo': ns.echo} }}
+      # Erfuellten Echo-Eintrag verbrauchen, abgelaufene entfernen
+      - action: input_text.set_value
+        continue_on_error: true
+        target:
+          entity_id: input_text.eigene_sollwerte_raum_a
+        data:
+          value: "{{ auswertung.liste }}"
+      - condition: template
+        value_template: >-
+          {% set wunsch = states('input_number.wunschtemp_raum_a') %}
+          {{ stabil and is_number(wunsch)
+             and (neuer_wunsch | float - wunsch | float) | abs > 0.01
+             and (direkt_in_ha or not auswertung.echo) }}
+      - action: input_number.set_value
+        target:
+          entity_id: input_number.wunschtemp_raum_a
+        data:
+          value: "{{ [[neuer_wunsch | float, 16] | max, 30] | min }}"
